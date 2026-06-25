@@ -1,7 +1,7 @@
 import csv
 import io
 from datetime import datetime
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -12,6 +12,21 @@ from app.models import User, Certificate, AuditLog
 from app.schemas.certificate import CertificateStats
 
 router = APIRouter()
+
+# Characters that trigger formula execution in spreadsheet apps.
+_FORMULA_CHARS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value: object) -> str:
+    """Prefix values that start with formula trigger characters with a single quote.
+
+    Prevents CSV injection when certificate fields from remote servers
+    (common_name, issuer, hostname) are opened in Excel or Google Sheets.
+    """
+    s = "" if value is None else str(value)
+    if s and s[0] in _FORMULA_CHARS:
+        return "'" + s
+    return s
 
 
 @router.get("/summary")
@@ -75,7 +90,8 @@ async def export_csv(
     ])
     for c in certs:
         writer.writerow([
-            c.common_name, c.hostname, c.port, c.issuer, c.not_before, c.not_after,
+            _csv_safe(c.common_name), _csv_safe(c.hostname), c.port,
+            _csv_safe(c.issuer), c.not_before, c.not_after,
             c.days_until_expiry, c.status, c.key_algorithm, c.key_size,
             c.is_wildcard, c.is_self_signed, c.source,
             c.last_checked_at.isoformat() if c.last_checked_at else "",
@@ -93,7 +109,7 @@ async def export_csv(
 async def audit_log(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-    limit: int = 100,
+    limit: int = Query(default=100, ge=1, le=500),
 ):
     result = await db.execute(
         select(AuditLog)

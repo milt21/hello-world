@@ -21,6 +21,20 @@ PLAN_PRICE_IDS = {
     "enterprise": settings.STRIPE_PRICE_ENTERPRISE,
 }
 
+# Reverse map: price_id → plan name.  Built at import time so webhook
+# can resolve the plan without trusting metadata on the Stripe object.
+PRICE_ID_TO_PLAN: dict[str, str] = {
+    price_id: plan
+    for plan, price_id in PLAN_PRICE_IDS.items()
+    if price_id  # skip empty strings from unconfigured env vars
+}
+
+VALID_PLANS = frozenset(PLAN_LIMITS)
+
+
+def plan_from_price_id(price_id: str) -> str | None:
+    return PRICE_ID_TO_PLAN.get(price_id)
+
 
 def create_customer(email: str, name: str, org_id: str) -> stripe.Customer:
     return stripe.Customer.create(
@@ -36,9 +50,12 @@ def create_checkout_session(
     success_url: str,
     cancel_url: str,
 ) -> stripe.checkout.Session:
+    if plan not in VALID_PLANS:
+        raise ValueError(f"Unknown plan: {plan!r}")
+
     price_id = PLAN_PRICE_IDS.get(plan)
     if not price_id:
-        raise ValueError(f"Unknown plan: {plan}")
+        raise ValueError(f"Price ID not configured for plan: {plan!r}")
 
     return stripe.checkout.Session.create(
         customer=customer_id,
@@ -46,7 +63,10 @@ def create_checkout_session(
         line_items=[{"price": price_id, "quantity": 1}],
         success_url=success_url,
         cancel_url=cancel_url,
-        subscription_data={"trial_period_days": 14},
+        subscription_data={
+            "trial_period_days": 14,
+            "metadata": {"plan": plan},  # stored on the sub so webhook can read it
+        },
     )
 
 

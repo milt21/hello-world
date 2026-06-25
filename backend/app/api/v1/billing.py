@@ -1,5 +1,6 @@
 import stripe
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -14,13 +15,20 @@ router = APIRouter()
 FRONTEND_URL = "https://app.certguard.io"
 
 
+class CheckoutRequest(BaseModel):
+    plan: str
+
+
 @router.post("/checkout")
 async def create_checkout(
-    payload: dict,
+    payload: CheckoutRequest,
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    plan = payload.get("plan", "professional")
+    # Validate plan against known values before calling Stripe.
+    plan = payload.plan
+    if plan not in stripe_service.VALID_PLANS:
+        raise HTTPException(status_code=400, detail=f"Invalid plan: {plan!r}")
     org = await db.get(Organization, current_user.organization_id)
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
@@ -105,8 +113,17 @@ async def _handle_checkout_completed(session: dict, db: AsyncSession) -> None:
         return
 
     stripe_sub = stripe.Subscription.retrieve(subscription_id)
-    plan = stripe_sub["metadata"].get("plan", "professional")
-    limits = stripe_service.PLAN_LIMITS.get(plan, stripe_service.PLAN_LIMITS["professional"])
+
+    # Resolve plan from price_id (authoritative) rather than from metadata,
+    # since metadata could be manipulated outside this app.
+    price_id = (stripe_sub.get("items", {}).get("data", [{}]) or [{}])[0].get("price", {}).get("id", "")
+    plan = stripe_service.plan_from_price_id(price_id)
+    if not plan:
+        # Fall back to metadata only if price_id lookup fails (e.g., test mode).
+        plan = stripe_sub.get("metadata", {}).get("plan", "")
+    if plan not in stripe_service.VALID_PLANS:
+        plan = "professional"  # safe default; ops should investigate mismatches
+    limits = stripe_service.PLAN_LIMITS[plan]
 
     sub_result = await db.execute(
         select(Subscription).where(Subscription.organization_id == org.id)

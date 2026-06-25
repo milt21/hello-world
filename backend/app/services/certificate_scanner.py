@@ -4,17 +4,64 @@ Uses asyncio + ssl for non-blocking I/O so we can scan hundreds of certs concurr
 """
 
 import asyncio
+import ipaddress
+import re
 import ssl
 import socket
-import json
 from datetime import datetime, date, timezone
 from typing import Optional
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import NameOID, ExtensionOID
 import binascii
 
 from app.core.config import settings
+
+# RFC 1918 + loopback + link-local + other reserved ranges that must never be scanned.
+_BLOCKED_NETWORKS = [
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),   # AWS/Azure metadata service
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("255.255.255.255/32"),
+    ipaddress.ip_network("::1/128"),           # IPv6 loopback
+    ipaddress.ip_network("fc00::/7"),          # IPv6 unique local
+    ipaddress.ip_network("fe80::/10"),         # IPv6 link-local
+]
+
+
+def _assert_public_host(hostname: str) -> None:
+    """Raise ValueError if hostname resolves to any private/reserved IP.
+
+    Guards against SSRF attacks targeting cloud metadata endpoints,
+    internal databases, or VPC-private services.
+    """
+    try:
+        # getaddrinfo returns all A/AAAA records; check every resolved address.
+        addrs = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        raise ValueError(f"Cannot resolve hostname: {hostname!r}")
+
+    for _family, _type, _proto, _canonname, sockaddr in addrs:
+        raw_ip = sockaddr[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        for net in _BLOCKED_NETWORKS:
+            if addr in net:
+                raise ValueError(
+                    f"Scanning internal/private addresses is not permitted ({raw_ip})"
+                )
 
 
 class ScanResult:
@@ -41,11 +88,14 @@ async def scan_certificate(hostname: str, port: int = 443, timeout: int = None) 
     result = ScanResult()
 
     try:
+        # SSRF guard — resolve and validate before opening any connection.
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, _assert_public_host, hostname)
+
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
 
-        loop = asyncio.get_event_loop()
         der_cert = await asyncio.wait_for(
             loop.run_in_executor(None, _fetch_cert_sync, hostname, port, ctx),
             timeout=timeout,
@@ -65,9 +115,15 @@ async def scan_certificate(hostname: str, port: int = 443, timeout: int = None) 
     except asyncio.TimeoutError:
         result.status = "error"
         result.error = f"Connection timed out after {timeout}s"
-    except Exception as e:
+    except ValueError as e:
+        # SSRF guard or hostname resolution failures — surface clearly.
         result.status = "error"
         result.error = str(e)
+    except Exception:
+        # Deliberately opaque — avoids leaking internal network topology
+        # via exception messages (e.g., "Connection refused to 10.0.0.5").
+        result.status = "error"
+        result.error = "Connection failed"
 
     return result
 

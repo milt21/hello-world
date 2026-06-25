@@ -1,19 +1,32 @@
+import time
 import httpx
 from jose import jwt, JWTError
 from fastapi import HTTPException, status
-from functools import lru_cache
 from .config import settings
 
+# JWKS cache: refreshed every 12 hours so Auth0 key rotation is picked up.
+_jwks_cache: dict = {}
+_jwks_fetched_at: float = 0.0
+_JWKS_TTL = 43200  # 12 hours in seconds
 
-@lru_cache(maxsize=1)
+
 def _get_jwks() -> dict:
-    url = f"https://{settings.AUTH0_DOMAIN}/.well-known/jwks.json"
-    response = httpx.get(url)
-    response.raise_for_status()
-    return response.json()
+    global _jwks_cache, _jwks_fetched_at
+    if not _jwks_cache or (time.monotonic() - _jwks_fetched_at) > _JWKS_TTL:
+        url = f"https://{settings.AUTH0_DOMAIN}/.well-known/jwks.json"
+        response = httpx.get(url, timeout=10)
+        response.raise_for_status()
+        _jwks_cache = response.json()
+        _jwks_fetched_at = time.monotonic()
+    return _jwks_cache
 
 
 def verify_token(token: str) -> dict:
+    # Generic error message prevents callers from fingerprinting token structure.
+    _bad_token = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired token",
+    )
     try:
         jwks = _get_jwks()
         unverified_header = jwt.get_unverified_header(token)
@@ -32,7 +45,7 @@ def verify_token(token: str) -> dict:
             None,
         )
         if not rsa_key:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+            raise _bad_token
 
         payload = jwt.decode(
             token,
@@ -42,8 +55,9 @@ def verify_token(token: str) -> dict:
             issuer=f"https://{settings.AUTH0_DOMAIN}/",
         )
         return payload
-    except JWTError as e:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Token validation failed: {str(e)}",
-        )
+    except HTTPException:
+        raise
+    except JWTError:
+        raise _bad_token
+    except Exception:
+        raise _bad_token
