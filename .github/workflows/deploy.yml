@@ -1,0 +1,38 @@
+name: Deploy
+
+on:
+  push:
+    branches: [master]
+
+jobs:
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and push backend image
+        run: |
+          echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login ${{ secrets.REGISTRY_URL }} -u ${{ secrets.REGISTRY_USERNAME }} --password-stdin
+          docker build -t ${{ secrets.REGISTRY_URL }}/certguard-backend:${{ github.sha }} ./backend
+          docker push ${{ secrets.REGISTRY_URL }}/certguard-backend:${{ github.sha }}
+
+      - name: Build and push frontend image
+        run: |
+          docker build -t ${{ secrets.REGISTRY_URL }}/certguard-frontend:${{ github.sha }} ./frontend
+          docker push ${{ secrets.REGISTRY_URL }}/certguard-frontend:${{ github.sha }}
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd /opt/certguard
+            export IMAGE_TAG=${{ github.sha }}
+            docker compose pull
+            docker compose up -d --no-build
+            docker compose exec -T backend alembic upgrade head
+            echo "Deploy complete: $IMAGE_TAG"
