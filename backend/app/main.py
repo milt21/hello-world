@@ -8,9 +8,6 @@ from app.core.config import settings
 from app.api.v1 import api_router
 from app.services.scheduler import scheduler
 
-# Allowed source IPs for /metrics (Prometheus scraper, localhost, Docker bridge).
-_METRICS_ALLOWED_IPS = {"127.0.0.1", "::1", "172.17.0.1", "prometheus"}
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -44,7 +41,7 @@ Instrumentator().instrument(app)
 @app.get("/metrics", include_in_schema=False)
 async def metrics(request: Request) -> Response:
     client_ip = request.client.host if request.client else ""
-    if client_ip not in _METRICS_ALLOWED_IPS:
+    if client_ip not in settings.metrics_allowed_ips:
         # 404 rather than 403 so endpoint existence is not disclosed.
         return Response(status_code=404)
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)

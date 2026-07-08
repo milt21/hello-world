@@ -4,7 +4,7 @@ fires expiry alerts when a certificate crosses a configured threshold.
 """
 
 import asyncio
-import json
+import functools
 import logging
 from datetime import datetime, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -55,16 +55,21 @@ async def daily_scan_all():
                     await _check_and_send_alerts(db, cert, scan.days_until_expiry)
             except Exception as e:
                 logger.error("Error scanning cert %s: %s", cert.id, e)
+                await db.rollback()
 
     logger.info("Daily scan complete — %d certificates checked", len(certs))
 
 
 async def _check_and_send_alerts(db: AsyncSession, cert: Certificate, days: int) -> None:
-    for threshold in settings.alert_threshold_days:
+    loop = asyncio.get_event_loop()
+
+    # Iterate thresholds ascending so the most urgent (smallest) fires first.
+    # If we iterated descending (90→1) a cert with 5 days remaining would consume
+    # the "90-day" slot and never reach the "7-day" or "1-day" urgent alerts.
+    for threshold in sorted(settings.alert_threshold_days):
         if days > threshold:
             continue
 
-        # Check if we already sent an alert for this threshold
         existing = await db.execute(
             select(CertificateAlert).where(
                 CertificateAlert.certificate_id == cert.id,
@@ -74,7 +79,6 @@ async def _check_and_send_alerts(db: AsyncSession, cert: Certificate, days: int)
         if existing.scalar_one_or_none():
             continue
 
-        # Fetch org users to notify
         org = await db.get(Organization, cert.organization_id)
         if not org:
             continue
@@ -84,25 +88,41 @@ async def _check_and_send_alerts(db: AsyncSession, cert: Certificate, days: int)
         )
         users = users_result.scalars().all()
 
+        # Run the synchronous SendGrid HTTP call in a thread-pool executor so
+        # it does not block the asyncio event loop during the email round-trip.
+        any_sent = False
         for user in users:
-            send_expiry_alert(
-                to_email=user.email,
-                to_name=user.full_name or user.email,
-                cert_id=str(cert.id),
-                common_name=cert.common_name,
-                hostname=cert.hostname,
-                port=cert.port,
-                issuer=cert.issuer or "Unknown",
-                not_after=str(cert.not_after),
-                days=days,
+            sent = await loop.run_in_executor(
+                None,
+                functools.partial(
+                    send_expiry_alert,
+                    to_email=user.email,
+                    to_name=user.full_name or user.email,
+                    cert_id=str(cert.id),
+                    common_name=cert.common_name,
+                    hostname=cert.hostname,
+                    port=cert.port,
+                    issuer=cert.issuer or "Unknown",
+                    not_after=str(cert.not_after),
+                    days=days,
+                ),
             )
+            if sent:
+                any_sent = True
 
-        alert = CertificateAlert(
-            certificate_id=cert.id,
-            threshold_days=threshold,
-            channel="email",
-        )
-        db.add(alert)
-        await db.commit()
-        logger.info("Alert sent: cert=%s threshold=%d days=%d", cert.id, threshold, days)
+        # Only record the deduplication row when at least one delivery succeeded.
+        # If every send failed, the row is NOT written so tomorrow's run retries.
+        if any_sent:
+            alert = CertificateAlert(
+                certificate_id=cert.id,
+                threshold_days=threshold,
+                channel="email",
+            )
+            db.add(alert)
+            await db.commit()
+            logger.info("Alert sent: cert=%s threshold=%d days=%d", cert.id, threshold, days)
+        else:
+            logger.warning(
+                "All alert deliveries failed for cert=%s threshold=%d", cert.id, threshold
+            )
         break  # Only alert for the most urgent threshold per run

@@ -8,13 +8,13 @@ from app.database import get_db
 from app.api.deps import get_current_user
 from app.models import User, Certificate
 from app.schemas.certificate import (
-    CertificateCreate,
     CertificateRead,
     CertificateUpdate,
     CertificateScanRequest,
     CertificateStats,
 )
 from app.services.certificate_scanner import scan_certificate
+from app.services.audit import create_audit_log
 
 router = APIRouter()
 
@@ -81,6 +81,16 @@ async def scan_and_add(
             detail=f"Certificate limit ({org.cert_limit}) reached. Upgrade your plan.",
         )
 
+    existing = await db.execute(
+        select(Certificate).where(
+            Certificate.organization_id == org.id,
+            Certificate.hostname == payload.hostname,
+            Certificate.port == payload.port,
+        )
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="Certificate for this hostname:port already exists")
+
     scan = await scan_certificate(payload.hostname, payload.port)
 
     cert = Certificate(
@@ -105,6 +115,8 @@ async def scan_and_add(
         last_error=scan.error,
     )
     db.add(cert)
+    await db.flush()
+    await create_audit_log(db, org.id, current_user.id, "scan", "certificate", str(cert.id), {"hostname": payload.hostname, "port": payload.port})
     await db.commit()
     await db.refresh(cert)
     return cert
@@ -133,7 +145,7 @@ async def update_certificate(
     if not cert or cert.organization_id != current_user.organization_id:
         raise HTTPException(status_code=404, detail="Certificate not found")
 
-    for field, value in payload.model_dump(exclude_none=True).items():
+    for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(cert, field, value)
     await db.commit()
     await db.refresh(cert)
@@ -177,5 +189,6 @@ async def delete_certificate(
     cert = await db.get(Certificate, cert_id)
     if not cert or cert.organization_id != current_user.organization_id:
         raise HTTPException(status_code=404, detail="Certificate not found")
+    await create_audit_log(db, current_user.organization_id, current_user.id, "delete", "certificate", str(cert_id), {"hostname": cert.hostname})
     await db.delete(cert)
     await db.commit()

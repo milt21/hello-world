@@ -1,13 +1,13 @@
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.database import get_db
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_admin
 from app.models import User, Certificate, AuditLog
 from app.schemas.certificate import CertificateStats
 
@@ -59,7 +59,7 @@ async def summary_report(
                 buckets["90+"].append(c)
 
     return {
-        "generated_at": datetime.utcnow().isoformat(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "total_certificates": len(certs),
         "expiry_buckets": {k: len(v) for k, v in buckets.items()},
         "critical": [
@@ -107,7 +107,7 @@ async def export_csv(
 
 @router.get("/audit")
 async def audit_log(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     limit: int = Query(default=100, ge=1, le=500),
 ):

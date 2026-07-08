@@ -2,10 +2,13 @@
 Sends expiry alert emails via SendGrid. Called by the scheduler service.
 """
 
-import json
+import html
+import logging
 from sendgrid import SendGridAPIClient
 from sendgrid.helpers.mail import Mail, To
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 EXPIRY_EMAIL_TEMPLATE = """
@@ -57,13 +60,21 @@ def send_expiry_alert(
     if not settings.SENDGRID_API_KEY:
         return False
 
+    # Strip CRLF before using cert fields in the email subject to prevent
+    # SMTP header injection. These characters would let an attacker inject
+    # additional headers (Bcc, Content-Type, etc.) into the outbound message.
+    safe_subject_cn = common_name.replace("\r", "").replace("\n", "")
+
+    # HTML-escape all certificate-derived fields before inserting them into the
+    # email body. TLS certificate fields (CN, O, issuer) are attacker-controlled
+    # and can contain arbitrary strings including HTML tags and script elements.
     body = EXPIRY_EMAIL_TEMPLATE.format(
         days=days,
-        common_name=common_name,
-        hostname=hostname,
+        common_name=html.escape(common_name),
+        hostname=html.escape(hostname),
         port=port,
-        issuer=issuer or "Unknown",
-        not_after=not_after,
+        issuer=html.escape(issuer or "Unknown"),
+        not_after=html.escape(str(not_after)),
         color=_days_color(days),
         dashboard_url=dashboard_url,
         cert_id=cert_id,
@@ -72,7 +83,7 @@ def send_expiry_alert(
     message = Mail(
         from_email=(settings.SENDGRID_FROM_EMAIL, settings.SENDGRID_FROM_NAME),
         to_emails=To(to_email, to_name),
-        subject=f"[CertGuard] {common_name} expires in {days} days",
+        subject=f"[CertGuard] {safe_subject_cn} expires in {days} days",
         html_content=body,
     )
 
@@ -81,4 +92,5 @@ def send_expiry_alert(
         response = sg.send(message)
         return response.status_code in (200, 202)
     except Exception:
+        logger.error("Failed to send expiry alert to %s for cert %s", to_email, cert_id, exc_info=True)
         return False

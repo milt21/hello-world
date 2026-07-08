@@ -1,7 +1,8 @@
-import re
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from typing import Optional
 
 from app.database import get_db
 from app.api.deps import get_current_user, require_admin
@@ -9,6 +10,11 @@ from app.models import User, Organization
 from app.schemas.organization import OrganizationCreate, OrganizationRead
 
 router = APIRouter()
+
+
+class OrganizationUpdate(BaseModel):
+    name: Optional[str] = Field(None, max_length=120)
+    domain: Optional[str] = Field(None, max_length=253)
 
 
 @router.post("", response_model=OrganizationRead, status_code=status.HTTP_201_CREATED)
@@ -50,7 +56,7 @@ async def get_my_organization(
 
 @router.patch("/me", response_model=OrganizationRead)
 async def update_organization(
-    payload: dict,
+    payload: OrganizationUpdate,
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
@@ -58,10 +64,8 @@ async def update_organization(
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
 
-    allowed = {"name", "domain"}
-    for field, value in payload.items():
-        if field in allowed:
-            setattr(org, field, value)
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(org, field, value)
     await db.commit()
     await db.refresh(org)
     return org

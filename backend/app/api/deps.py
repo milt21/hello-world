@@ -18,7 +18,7 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> User:
-    payload = verify_token(credentials.credentials)
+    payload = await verify_token(credentials.credentials)
 
     auth0_id = payload.get("sub")
     if not auth0_id:

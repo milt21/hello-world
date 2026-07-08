@@ -5,7 +5,6 @@ Uses asyncio + ssl for non-blocking I/O so we can scan hundreds of certs concurr
 
 import asyncio
 import ipaddress
-import re
 import ssl
 import socket
 from datetime import datetime, date, timezone
@@ -34,34 +33,58 @@ _BLOCKED_NETWORKS = [
     ipaddress.ip_network("240.0.0.0/4"),
     ipaddress.ip_network("255.255.255.255/32"),
     ipaddress.ip_network("::1/128"),           # IPv6 loopback
+    ipaddress.ip_network("::/128"),            # Unspecified address
+    ipaddress.ip_network("::ffff:0:0/96"),     # IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1)
+    ipaddress.ip_network("64:ff9b::/96"),      # NAT64
     ipaddress.ip_network("fc00::/7"),          # IPv6 unique local
     ipaddress.ip_network("fe80::/10"),         # IPv6 link-local
 ]
 
 
-def _assert_public_host(hostname: str) -> None:
-    """Raise ValueError if hostname resolves to any private/reserved IP.
+def _assert_and_resolve(hostname: str) -> str:
+    """Resolve hostname, validate every resulting IP against the SSRF blocklist,
+    and return the first resolved IP string.
 
-    Guards against SSRF attacks targeting cloud metadata endpoints,
-    internal databases, or VPC-private services.
+    Combining resolution and validation in one call eliminates the TOCTOU window
+    that DNS rebinding attacks exploit: the IP returned here is the same IP passed
+    directly to socket.create_connection, so no second DNS lookup ever occurs.
     """
     try:
-        # getaddrinfo returns all A/AAAA records; check every resolved address.
         addrs = socket.getaddrinfo(hostname, None)
     except socket.gaierror:
         raise ValueError(f"Cannot resolve hostname: {hostname!r}")
 
+    if not addrs:
+        raise ValueError(f"No addresses resolved for: {hostname!r}")
+
+    first_ip: Optional[str] = None
     for _family, _type, _proto, _canonname, sockaddr in addrs:
         raw_ip = sockaddr[0]
         try:
             addr = ipaddress.ip_address(raw_ip)
         except ValueError:
             continue
+
+        # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) so they
+        # are also tested against the IPv4 blocklist entries.
+        check_addr = (
+            addr.ipv4_mapped
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped
+            else addr
+        )
+
         for net in _BLOCKED_NETWORKS:
-            if addr in net:
+            if check_addr in net or addr in net:
                 raise ValueError(
                     f"Scanning internal/private addresses is not permitted ({raw_ip})"
                 )
+
+        if first_ip is None:
+            first_ip = raw_ip
+
+    if first_ip is None:
+        raise ValueError(f"Could not extract a valid address for: {hostname!r}")
+    return first_ip
 
 
 class ScanResult:
@@ -88,16 +111,23 @@ async def scan_certificate(hostname: str, port: int = 443, timeout: int = None) 
     result = ScanResult()
 
     try:
-        # SSRF guard — resolve and validate before opening any connection.
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, _assert_public_host, hostname)
+
+        # SSRF guard: resolve, validate all IPs, and return the first resolved IP in
+        # one atomic step. The returned IP is used directly for the TCP connection,
+        # so no second DNS lookup is performed — DNS rebinding is not possible.
+        resolved_ip = await asyncio.wait_for(
+            loop.run_in_executor(None, _assert_and_resolve, hostname),
+            timeout=timeout,
+        )
 
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
 
+        # Connect to the pre-validated IP; pass original hostname for TLS SNI.
         der_cert = await asyncio.wait_for(
-            loop.run_in_executor(None, _fetch_cert_sync, hostname, port, ctx),
+            loop.run_in_executor(None, _fetch_cert_sync, resolved_ip, port, ctx, hostname, timeout),
             timeout=timeout,
         )
         _parse_cert(der_cert, result)
@@ -128,9 +158,11 @@ async def scan_certificate(hostname: str, port: int = 443, timeout: int = None) 
     return result
 
 
-def _fetch_cert_sync(hostname: str, port: int, ctx: ssl.SSLContext) -> bytes:
-    with socket.create_connection((hostname, port), timeout=10) as sock:
-        with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
+def _fetch_cert_sync(resolved_ip: str, port: int, ctx: ssl.SSLContext, server_hostname: str, timeout: int) -> bytes:
+    # Connect to the pre-validated IP directly — no OS DNS lookup occurs here.
+    # server_hostname is the original hostname, required for SNI and cert name checks.
+    with socket.create_connection((resolved_ip, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=server_hostname) as ssock:
             return ssock.getpeercert(binary_form=True)
 
 

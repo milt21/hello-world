@@ -9,6 +9,7 @@ from app.api.deps import get_current_user, require_admin
 from app.models import User, Organization, Subscription
 from app.schemas.subscription import SubscriptionRead
 from app.services import stripe_service
+from app.services.audit import create_audit_log
 
 router = APIRouter()
 
@@ -132,6 +133,7 @@ async def _handle_checkout_completed(session: dict, db: AsyncSession) -> None:
 
     if sub:
         sub.stripe_subscription_id = subscription_id
+        sub.stripe_price_id = price_id
         sub.plan = plan
         sub.status = "active"
         sub.amount_cents = limits["amount_cents"]
@@ -139,6 +141,7 @@ async def _handle_checkout_completed(session: dict, db: AsyncSession) -> None:
         sub = Subscription(
             organization_id=org.id,
             stripe_subscription_id=subscription_id,
+            stripe_price_id=price_id,
             plan=plan,
             status="active",
             amount_cents=limits["amount_cents"],
@@ -147,6 +150,7 @@ async def _handle_checkout_completed(session: dict, db: AsyncSession) -> None:
 
     org.plan = plan
     org.cert_limit = limits["cert_limit"]
+    await create_audit_log(db, org.id, None, "plan_change", "organization", str(org.id), {"plan": plan, "trigger": "checkout_completed"})
     await db.commit()
 
 
@@ -160,6 +164,21 @@ async def _handle_subscription_changed(stripe_sub: dict, db: AsyncSession) -> No
     if not sub:
         return
 
-    sub.status = stripe_sub["status"]
+    new_status = stripe_sub["status"]
+    sub.status = new_status
     sub.cancel_at_period_end = stripe_sub.get("cancel_at_period_end", False)
+
+    # Revoke paid-tier access when the subscription is no longer active.
+    # Without this, cancelled subscribers retain elevated cert_limit indefinitely.
+    if new_status in ("canceled", "past_due", "unpaid"):
+        org_result = await db.execute(
+            select(Organization).where(Organization.id == sub.organization_id)
+        )
+        org = org_result.scalar_one_or_none()
+        if org:
+            starter = stripe_service.PLAN_LIMITS["starter"]
+            org.plan = "starter"
+            org.cert_limit = starter["cert_limit"]
+            await create_audit_log(db, org.id, None, "plan_change", "organization", str(org.id), {"plan": "starter", "trigger": new_status})
+
     await db.commit()

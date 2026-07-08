@@ -27,16 +27,6 @@ class CertificateScanRequest(BaseModel):
         return v
 
 
-class CertificateCreate(BaseModel):
-    hostname: str
-    port: int = 443
-    common_name: str
-    issuer: Optional[str] = None
-    not_before: Optional[date] = None
-    not_after: Optional[date] = None
-    source: str = "manual"
-
-
 class CertificateUpdate(BaseModel):
     # hostname and port are intentionally excluded — changing them after
     # creation bypasses SSRF validation applied at scan time.

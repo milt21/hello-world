@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone
 from pydantic import BaseModel, EmailStr
 from typing import Optional
@@ -11,6 +12,7 @@ from app.api.deps import get_current_user
 from app.core.security import verify_token
 from app.models import User
 from app.schemas.user import UserRead
+from app.services.audit import create_audit_log
 
 router = APIRouter()
 bearer_scheme = HTTPBearer()
@@ -36,7 +38,7 @@ async def register(
     The JWT must be valid. auth0_id (sub) and email come from the
     verified token, not from the request body.
     """
-    token_data = verify_token(credentials.credentials)
+    token_data = await verify_token(credentials.credentials)
 
     auth0_id = token_data.get("sub")
     if not auth0_id:
@@ -57,8 +59,12 @@ async def register(
         full_name=payload.full_name,
     )
     db.add(user)
-    await db.commit()
-    await db.refresh(user)
+    try:
+        await db.commit()
+        await db.refresh(user)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="User already registered")
     return user
 
 

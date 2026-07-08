@@ -1,18 +1,11 @@
 import uuid
 from datetime import datetime
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 from typing import Optional
-
-
-class UserCreate(BaseModel):
-    auth0_id: str
-    email: EmailStr
-    full_name: Optional[str] = None
 
 
 class UserRead(BaseModel):
     id: uuid.UUID
-    auth0_id: str
     email: str
     full_name: Optional[str]
     role: str
